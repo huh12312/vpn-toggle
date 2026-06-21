@@ -2,6 +2,15 @@
 
 All notable changes to VPN Toggle are documented here.
 
+## [1.1.24] — 2026-06-21
+
+### Fixed
+- **Credentials no longer lost on restart/reboot** — the `keyring` v3 dependency was declared with no backend feature, so it silently fell back to an in-memory mock store: saves (and their post-save verification) succeeded within the running process, but every credential vanished on the next launch. Enabled the real OS backends per platform (Windows Credential Manager via `windows-native`, macOS Keychain via `apple-native`, Linux Secret Service via `sync-secret-service`). Credentials now persist across reboots. **Note:** old credentials only ever lived in volatile memory, so you must re-enter the API key/secret once after updating.
+
+### Changed
+- **Keyring error reporting** — startup credential load now distinguishes "not configured" (`NoEntry`, silent) from a genuine backend failure (logged), instead of swallowing every error identically.
+- **Cross-platform logging** — `app.log` location now resolves correctly on Linux (`$XDG_STATE_HOME`/`~/.local/state`) and macOS (`~/Library/Logs`) in addition to Windows (`%APPDATA%`); previously logging was a silent no-op off Windows.
+
 ## [1.1.14] — 2026-03-13
 
 ### Security

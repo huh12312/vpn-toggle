@@ -1,7 +1,7 @@
 // Prevents additional console window on Windows in release
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use base64::{Engine as _, engine::general_purpose};
+use base64::{engine::general_purpose, Engine as _};
 use futures::future::join_all;
 use keyring::Entry;
 use local_ip_address::local_ip;
@@ -9,14 +9,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_store::StoreExt;
 
 // ── Tray icons (embedded at compile time) ────────────────────────────────────
 
-const TRAY_ICON_ON:  &[u8] = include_bytes!("../icons/tray-on-32.png");
+const TRAY_ICON_ON: &[u8] = include_bytes!("../icons/tray-on-32.png");
 const TRAY_ICON_OFF: &[u8] = include_bytes!("../icons/tray-off-32.png");
 
 // ── RwLock helper trait ──────────────────────────────────────────────────────
@@ -38,7 +38,11 @@ impl<T> RwLockExt<T> for std::sync::RwLock<T> {
 struct TrayState(tauri::tray::TrayIcon);
 
 fn update_tray_icon(app: &AppHandle, any_enabled: bool) {
-    let bytes = if any_enabled { TRAY_ICON_ON } else { TRAY_ICON_OFF };
+    let bytes = if any_enabled {
+        TRAY_ICON_ON
+    } else {
+        TRAY_ICON_OFF
+    };
     if let Ok(icon) = tauri::image::Image::from_bytes(bytes) {
         let tray = app.state::<TrayState>();
         let _ = tray.0.set_icon(Some(icon));
@@ -48,11 +52,40 @@ fn update_tray_icon(app: &AppHandle, any_enabled: bool) {
 // ── Startup logging ──────────────────────────────────────────────────────────
 
 fn log_path() -> Option<std::path::PathBuf> {
-    std::env::var("APPDATA").ok().map(|appdata| {
-        std::path::PathBuf::from(appdata)
-            .join("VPN Toggle")
-            .join("app.log")
-    })
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("APPDATA").ok().map(|appdata| {
+            std::path::PathBuf::from(appdata)
+                .join("VPN Toggle")
+                .join("app.log")
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("HOME").ok().map(|home| {
+            std::path::PathBuf::from(home)
+                .join("Library")
+                .join("Logs")
+                .join("VPN Toggle")
+                .join("app.log")
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let base = std::env::var("XDG_STATE_HOME")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|home| std::path::PathBuf::from(home).join(".local").join("state"))
+            });
+        base.map(|b| b.join("VPN Toggle").join("app.log"))
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 const LOG_MAX_BYTES: u64 = 1_000_000; // 1 MB — rotate when exceeded
@@ -102,9 +135,9 @@ struct VpnGateway {
     display_name: String,
     gateway_name: String, // OPNsense gateway name for status checks (e.g. WAN_VPN)
     #[serde(default)]
-    alias_name: String,   // Firewall alias name for toggle — serde(default) handles schema upgrades
+    alias_name: String, // Firewall alias name for toggle — serde(default) handles schema upgrades
     #[serde(default)]
-    id: String,           // Stable client-side ID for React key — not used by backend logic
+    id: String, // Stable client-side ID for React key — not used by backend logic
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -117,7 +150,9 @@ struct Settings {
     interface_ip: String,
 }
 
-fn default_verify_tls() -> bool { false }
+fn default_verify_tls() -> bool {
+    false
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -164,8 +199,8 @@ struct GatewayStatusResponse {
 
 struct AppState {
     settings: RwLock<Settings>,
-    client: reqwest::Client,            // TLS verification disabled (default, self-signed compat)
-    client_verified: reqwest::Client,   // TLS verification enabled
+    client: reqwest::Client, // TLS verification disabled (default, self-signed compat)
+    client_verified: reqwest::Client, // TLS verification enabled
     /// Cached credentials loaded from OS keyring at startup.
     /// Updated on save_credentials / cleared on delete_credentials.
     /// Avoids hitting the keyring on every API call (important on Linux).
@@ -198,14 +233,39 @@ fn lock_settings(state: &State<'_, AppState>) -> Settings {
     state.settings.read_safe().clone()
 }
 
-/// Load credentials from OS keyring. Returns None if either credential is missing.
-/// Note: On macOS/Linux, this requires the app to run in a context with a running secret service.
-fn load_credentials_from_keyring() -> Option<(String, String)> {
-    let api_key_entry = Entry::new("vpn-toggle", "api_key").ok()?;
-    let api_secret_entry = Entry::new("vpn-toggle", "api_secret").ok()?;
+/// Map a keyring result to an `Option`, distinguishing "not set" from a real failure.
+///
+/// `NoEntry` (the credential simply isn't stored) returns `None` silently — that's the normal
+/// first-run state. Any other error (backend unavailable, keyring locked, etc.) is logged before
+/// returning `None`, so a missing-credentials state and a broken-keyring state are no longer
+/// conflated. `keyring::Error` is `#[non_exhaustive]`, so the catch-all arm is required.
+fn keyring_ok<T>(result: std::result::Result<T, keyring::Error>) -> Option<T> {
+    match result {
+        Ok(v) => Some(v),
+        Err(keyring::Error::NoEntry) => None,
+        Err(e) => {
+            write_log(&format!(
+                "Keyring: backend error reading credentials: {}",
+                e
+            ));
+            None
+        }
+    }
+}
 
-    let api_key = api_key_entry.get_password().ok()?;
-    let api_secret = api_secret_entry.get_password().ok()?;
+/// Load credentials from OS keyring.
+///
+/// Returns `None` if either credential is not set (`NoEntry`), logging nothing in that case.
+/// Returns `None` and logs an error if the keyring backend is unavailable, locked, or otherwise
+/// returns an unexpected error — so the caller can assume any log line has already been written.
+fn load_credentials_from_keyring() -> Option<(String, String)> {
+    // `Entry::new` only constructs the handle and never yields `NoEntry`; `keyring_ok` still
+    // covers that variant for completeness since the error type is non-exhaustive.
+    let api_key_entry = keyring_ok(Entry::new("vpn-toggle", "api_key"))?;
+    let api_secret_entry = keyring_ok(Entry::new("vpn-toggle", "api_secret"))?;
+
+    let api_key = keyring_ok(api_key_entry.get_password())?;
+    let api_secret = keyring_ok(api_secret_entry.get_password())?;
 
     Some((api_key, api_secret))
 }
@@ -218,17 +278,26 @@ fn auth_header(api_key: &str, api_secret: &str) -> String {
 }
 
 fn host_from_url(url: &str) -> Option<String> {
-    let stripped = url.trim()
+    let stripped = url
+        .trim()
         .trim_start_matches("https://")
         .trim_start_matches("http://");
     let host_port = stripped.split('/').next().unwrap_or("");
     let host = if host_port.starts_with('[') {
         // IPv6 literal: [::1]:444 — extract between brackets
-        host_port.find(']').map(|i| &host_port[1..i]).unwrap_or("").trim()
+        host_port
+            .find(']')
+            .map(|i| &host_port[1..i])
+            .unwrap_or("")
+            .trim()
     } else {
         host_port.split(':').next().unwrap_or("").trim()
     };
-    if host.is_empty() { None } else { Some(host.to_string()) }
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
 }
 
 fn get_local_ip_for(settings: &Settings) -> Result<String, String> {
@@ -256,7 +325,11 @@ fn normalize_url(url: &str) -> String {
 }
 
 fn pick_client<'a>(state: &'a AppState, settings: &Settings) -> &'a reqwest::Client {
-    if settings.verify_tls { &state.client_verified } else { &state.client }
+    if settings.verify_tls {
+        &state.client_verified
+    } else {
+        &state.client
+    }
 }
 
 fn load_settings_from_store(app: &AppHandle) -> Settings {
@@ -276,10 +349,16 @@ fn load_settings_from_store(app: &AppHandle) -> Settings {
 }
 
 fn persist_settings(app: &AppHandle, settings: &Settings) -> Result<(), String> {
-    let store = app.store(".vpn-toggle.dat")
+    let store = app
+        .store(".vpn-toggle.dat")
         .map_err(|e| format!("Store error: {}", e))?;
-    store.set(STORE_KEY, serde_json::to_value(settings).map_err(|e| e.to_string())?);
-    store.save().map_err(|e| format!("Failed to save store: {}", e))?;
+    store.set(
+        STORE_KEY,
+        serde_json::to_value(settings).map_err(|e| e.to_string())?,
+    );
+    store
+        .save()
+        .map_err(|e| format!("Failed to save store: {}", e))?;
     Ok(())
 }
 
@@ -300,7 +379,10 @@ async fn fetch_alias_enabled(
         return Err("API credentials not configured".to_string());
     }
 
-    let url = format!("{}/api/firewall/alias_util/list/{}", settings.base_url, alias_name);
+    let url = format!(
+        "{}/api/firewall/alias_util/list/{}",
+        settings.base_url, alias_name
+    );
 
     let response = client
         .get(&url)
@@ -308,8 +390,11 @@ async fn fetch_alias_enabled(
         .send()
         .await
         .map_err(|e| {
-            if e.is_timeout() { "Connection to OPNsense timed out".to_string() }
-            else { format!("Alias API request failed: {}", e) }
+            if e.is_timeout() {
+                "Connection to OPNsense timed out".to_string()
+            } else {
+                format!("Alias API request failed: {}", e)
+            }
         })?;
 
     let http_status = response.status();
@@ -324,8 +409,11 @@ async fn fetch_alias_enabled(
     if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
         if let Some(rows) = json.get("rows").and_then(|v| v.as_array()) {
             return Ok(rows.iter().any(|row| {
-                row.get("ip").and_then(|v| v.as_str()).map(|ip| ip.trim() == local_ip).unwrap_or(false)
-                || row.as_str().map(|s| s.trim() == local_ip).unwrap_or(false)
+                row.get("ip")
+                    .and_then(|v| v.as_str())
+                    .map(|ip| ip.trim() == local_ip)
+                    .unwrap_or(false)
+                    || row.as_str().map(|s| s.trim() == local_ip).unwrap_or(false)
             }));
         }
     }
@@ -362,17 +450,25 @@ async fn fetch_all_gateway_statuses(
         .send()
         .await
         .map_err(|e| {
-            if e.is_timeout() { "Connection to OPNsense timed out".to_string() }
-            else { format!("Gateway status API request failed: {}", e) }
+            if e.is_timeout() {
+                "Connection to OPNsense timed out".to_string()
+            } else {
+                format!("Gateway status API request failed: {}", e)
+            }
         })?;
 
     let http_status = response.status();
     if !http_status.is_success() {
         let text = response.text().await.unwrap_or_default();
-        return Err(format!("Gateway status API error ({}): {}", http_status, text));
+        return Err(format!(
+            "Gateway status API error ({}): {}",
+            http_status, text
+        ));
     }
 
-    let resp: GatewayStatusResponse = response.json().await
+    let resp: GatewayStatusResponse = response
+        .json()
+        .await
         .map_err(|e| format!("Failed to parse gateway status response: {}", e))?;
     Ok(resp.items)
 }
@@ -389,8 +485,10 @@ fn lookup_gateway_info(
         if item.name == gateway_name {
             let is_online = !matches!(item.status.as_str(), "offline" | "down" | "force_down");
             if !is_online || item.status == "latency" {
-                write_log(&format!("Gateway '{}' status='{}' online={} rtt={:?} loss={:?}",
-                    gateway_name, item.status, is_online, item.rtt, item.loss));
+                write_log(&format!(
+                    "Gateway '{}' status='{}' online={} rtt={:?} loss={:?}",
+                    gateway_name, item.status, is_online, item.rtt, item.loss
+                ));
             }
             return Ok(GatewayInfo {
                 online: is_online,
@@ -402,7 +500,11 @@ fn lookup_gateway_info(
         }
     }
     let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
-    let msg = format!("Gateway '{}' not found. Available: [{}]", gateway_name, names.join(", "));
+    let msg = format!(
+        "Gateway '{}' not found. Available: [{}]",
+        gateway_name,
+        names.join(", ")
+    );
     write_log(&msg);
     Err(msg)
 }
@@ -425,8 +527,12 @@ async fn call_reconfigure(
         .send()
         .await
         .map_err(|e| {
-            if e.is_timeout() { "Alias updated but reconfigure timed out — changes may not be applied yet".to_string() }
-            else { format!("Reconfigure request failed: {}", e) }
+            if e.is_timeout() {
+                "Alias updated but reconfigure timed out — changes may not be applied yet"
+                    .to_string()
+            } else {
+                format!("Reconfigure request failed: {}", e)
+            }
         })?;
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
@@ -436,7 +542,8 @@ async fn call_reconfigure(
     // OPNsense may return 200 with {"status":"failed"} for application-level errors
     if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
         if json.get("status").and_then(|v| v.as_str()) == Some("failed") {
-            let detail = json.get("message")
+            let detail = json
+                .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown error")
                 .to_string();
@@ -470,22 +577,27 @@ async fn save_credentials(
     let old_api_secret = api_secret_entry.get_password().ok();
     let old_api_key = api_key_entry.get_password().ok();
 
-    api_secret_entry.set_password(&api_secret)
-        .map_err(|e| {
-            write_log(&format!("Keyring: failed to write api_secret: {}", e));
-            format!("Failed to save api_secret to keyring: {}", e)
-        })?;
+    api_secret_entry.set_password(&api_secret).map_err(|e| {
+        write_log(&format!("Keyring: failed to write api_secret: {}", e));
+        format!("Failed to save api_secret to keyring: {}", e)
+    })?;
 
-    api_key_entry.set_password(&api_key)
-        .map_err(|e| {
-            write_log(&format!("Keyring: failed to write api_key, restoring previous state: {}", e));
-            // Restore api_secret to its previous state rather than deleting it.
-            match &old_api_secret {
-                Some(old) => { let _ = api_secret_entry.set_password(old); }
-                None      => { let _ = api_secret_entry.delete_credential(); }
+    api_key_entry.set_password(&api_key).map_err(|e| {
+        write_log(&format!(
+            "Keyring: failed to write api_key, restoring previous state: {}",
+            e
+        ));
+        // Restore api_secret to its previous state rather than deleting it.
+        match &old_api_secret {
+            Some(old) => {
+                let _ = api_secret_entry.set_password(old);
             }
-            format!("Failed to save api_key to keyring: {}", e)
-        })?;
+            None => {
+                let _ = api_secret_entry.delete_credential();
+            }
+        }
+        format!("Failed to save api_key to keyring: {}", e)
+    })?;
 
     // Verify both values round-trip correctly to catch silent keyring failures.
     let saved_key = api_key_entry.get_password().ok();
@@ -494,14 +606,24 @@ async fn save_credentials(
         write_log("Keyring: post-save verification failed — restoring previous credentials");
         // Restore previous state
         match &old_api_key {
-            Some(old) => { let _ = api_key_entry.set_password(old); }
-            None      => { let _ = api_key_entry.delete_credential(); }
+            Some(old) => {
+                let _ = api_key_entry.set_password(old);
+            }
+            None => {
+                let _ = api_key_entry.delete_credential();
+            }
         }
         match &old_api_secret {
-            Some(old) => { let _ = api_secret_entry.set_password(old); }
-            None      => { let _ = api_secret_entry.delete_credential(); }
+            Some(old) => {
+                let _ = api_secret_entry.set_password(old);
+            }
+            None => {
+                let _ = api_secret_entry.delete_credential();
+            }
         }
-        return Err("Credentials could not be verified after saving. Please try again.".to_string());
+        return Err(
+            "Credentials could not be verified after saving. Please try again.".to_string(),
+        );
     }
 
     *state.credentials.write_safe() = Some((api_key, api_secret));
@@ -528,13 +650,19 @@ async fn delete_credentials(state: State<'_, AppState>) -> Result<(), String> {
     if let Err(e) = &key_result {
         if !matches!(e, keyring::Error::NoEntry) {
             errors.push(format!("api_key: {}", e));
-            write_log(&format!("delete_credentials: failed to delete api_key from keyring: {}", e));
+            write_log(&format!(
+                "delete_credentials: failed to delete api_key from keyring: {}",
+                e
+            ));
         }
     }
     if let Err(e) = &secret_result {
         if !matches!(e, keyring::Error::NoEntry) {
             errors.push(format!("api_secret: {}", e));
-            write_log(&format!("delete_credentials: failed to delete api_secret from keyring: {}", e));
+            write_log(&format!(
+                "delete_credentials: failed to delete api_secret from keyring: {}",
+                e
+            ));
         }
     }
 
@@ -568,8 +696,13 @@ async fn save_settings(
     // Validate alias names server-side (defense in depth against direct IPC calls).
     for gw in &normalized.gateways {
         if !gw.alias_name.is_empty() {
-            let valid = gw.alias_name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                && gw.alias_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            let valid = gw
+                .alias_name
+                .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && gw
+                    .alias_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
                 && gw.alias_name.len() <= 32;
             if !valid {
                 return Err(format!(
@@ -582,10 +715,14 @@ async fn save_settings(
 
     // Identify aliases being removed so we can clean up OPNsense and alias_states.
     let old_settings = lock_settings(&state);
-    let new_alias_set: std::collections::HashSet<&str> = normalized.gateways.iter()
+    let new_alias_set: std::collections::HashSet<&str> = normalized
+        .gateways
+        .iter()
         .map(|g| g.alias_name.as_str())
         .collect();
-    let removed_aliases: Vec<String> = old_settings.gateways.iter()
+    let removed_aliases: Vec<String> = old_settings
+        .gateways
+        .iter()
         .filter(|g| !new_alias_set.contains(g.alias_name.as_str()) && !g.alias_name.is_empty())
         .map(|g| g.alias_name.clone())
         .collect();
@@ -620,7 +757,8 @@ async fn save_settings(
             match get_local_ip_for(&old_settings) {
                 Ok(local_ip) => {
                     let delete_futures = removed_aliases.iter().map(|alias_name| {
-                        let url = format!("{}/api/firewall/alias_util/delete/{}", base_url, alias_name);
+                        let url =
+                            format!("{}/api/firewall/alias_util/delete/{}", base_url, alias_name);
                         let mut body = HashMap::new();
                         body.insert("address", local_ip.clone());
                         cleanup_client
@@ -636,7 +774,8 @@ async fn save_settings(
                             Ok(resp) if resp.status().is_success() => any_delete_succeeded = true,
                             Ok(resp) => write_log(&format!(
                                 "save_settings: alias_util/delete failed for '{}': HTTP {}",
-                                alias_name, resp.status()
+                                alias_name,
+                                resp.status()
                             )),
                             Err(e) => write_log(&format!(
                                 "save_settings: alias_util/delete request error for '{}': {}",
@@ -675,10 +814,13 @@ async fn toggle_vpn(
 ) -> Result<(), String> {
     let settings = lock_settings(&state);
 
-    let _toggle_guard = state.toggle_lock.try_lock()
+    let _toggle_guard = state
+        .toggle_lock
+        .try_lock()
         .map_err(|_| "A toggle is already in progress — please wait and try again".to_string())?;
 
-    let (api_key, api_secret) = state.credentials
+    let (api_key, api_secret) = state
+        .credentials
         .read_safe()
         .clone()
         .ok_or_else(|| "API credentials not configured".to_string())?;
@@ -686,7 +828,10 @@ async fn toggle_vpn(
     let local_ip = get_local_ip_for(&settings)?;
     let auth = auth_header(&api_key, &api_secret);
     let endpoint = if enable { "add" } else { "delete" };
-    let url = format!("{}/api/firewall/alias_util/{}/{}", settings.base_url, endpoint, &alias_name);
+    let url = format!(
+        "{}/api/firewall/alias_util/{}/{}",
+        settings.base_url, endpoint, &alias_name
+    );
 
     let mut body = HashMap::new();
     body.insert("address", local_ip.as_str());
@@ -699,8 +844,11 @@ async fn toggle_vpn(
         .send()
         .await
         .map_err(|e| {
-            if e.is_timeout() { "Connection to OPNsense timed out".to_string() }
-            else { format!("API request failed: {}", e) }
+            if e.is_timeout() {
+                "Connection to OPNsense timed out".to_string()
+            } else {
+                format!("API request failed: {}", e)
+            }
         })?;
 
     if !response.status().is_success() {
@@ -724,11 +872,15 @@ async fn toggle_vpn(
 }
 
 #[tauri::command]
-async fn get_all_vpn_status(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<VpnStatus>, String> {
+async fn get_all_vpn_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<VpnStatus>, String> {
     let settings = lock_settings(&state);
     let client = pick_client(&*state, &settings);
 
-    let (api_key, api_secret) = state.credentials
+    let (api_key, api_secret) = state
+        .credentials
         .read_safe()
         .clone()
         .ok_or_else(|| "API credentials not configured".to_string())?;
@@ -737,25 +889,44 @@ async fn get_all_vpn_status(app: AppHandle, state: State<'_, AppState>) -> Resul
     let local_ip = get_local_ip_for(&settings)?;
 
     // Fetch gateway status list once (1 HTTP request)
-    let gateway_status_list = fetch_all_gateway_statuses(&settings, &api_key, &api_secret, client).await;
+    let gateway_status_list =
+        fetch_all_gateway_statuses(&settings, &api_key, &api_secret, client).await;
 
     // Look up all gateway statuses synchronously (no I/O)
-    let gw_results: Vec<Result<GatewayInfo, String>> = settings.gateways.iter()
+    let gw_results: Vec<Result<GatewayInfo, String>> = settings
+        .gateways
+        .iter()
         .map(|gw| lookup_gateway_info(&gw.gateway_name, &gateway_status_list))
         .collect();
 
     // Fetch all alias states in parallel (N HTTP requests → max(latencies) not sum)
-    let alias_futures = settings.gateways.iter()
-        .map(|gw| fetch_alias_enabled(&gw.alias_name, &local_ip, &settings, &api_key, &api_secret, client));
+    let alias_futures = settings.gateways.iter().map(|gw| {
+        fetch_alias_enabled(
+            &gw.alias_name,
+            &local_ip,
+            &settings,
+            &api_key,
+            &api_secret,
+            client,
+        )
+    });
     let alias_results = join_all(alias_futures).await;
 
     // Build status vec
     let mut statuses = Vec::with_capacity(settings.gateways.len());
-    for ((gateway, gw_result), enabled_result) in settings.gateways.iter().zip(gw_results).zip(alias_results) {
+    for ((gateway, gw_result), enabled_result) in
+        settings.gateways.iter().zip(gw_results).zip(alias_results)
+    {
         let enabled = enabled_result.as_ref().copied().unwrap_or(false);
         let (online, gw_status, rtt, rttd, loss) = match &gw_result {
-            Ok(info) => (info.online, info.status.clone(), info.rtt.clone(), info.rttd.clone(), info.loss.clone()),
-            Err(_)   => (false, "unknown".to_string(), None, None, None),
+            Ok(info) => (
+                info.online,
+                info.status.clone(),
+                info.rtt.clone(),
+                info.rttd.clone(),
+                info.loss.clone(),
+            ),
+            Err(_) => (false, "unknown".to_string(), None, None, None),
         };
         let error = match (enabled_result.err(), gw_result.err()) {
             (None, None) => None,
@@ -804,8 +975,8 @@ async fn test_connection(state: State<'_, AppState>) -> Result<String, String> {
         return Err("Base URL is not configured".to_string());
     }
     let saved_creds = state.credentials.read_safe().clone();
-    let (api_key, api_secret) = saved_creds
-        .ok_or_else(|| "No credentials configured".to_string())?;
+    let (api_key, api_secret) =
+        saved_creds.ok_or_else(|| "No credentials configured".to_string())?;
     let client = pick_client(&*state, &settings);
     let url = format!("{}/api/routes/gateway/status", settings.base_url);
     let response = client
@@ -814,8 +985,11 @@ async fn test_connection(state: State<'_, AppState>) -> Result<String, String> {
         .send()
         .await
         .map_err(|e| {
-            if e.is_timeout() { "Connection timed out".to_string() }
-            else { format!("Connection failed: {}", e) }
+            if e.is_timeout() {
+                "Connection timed out".to_string()
+            } else {
+                format!("Connection failed: {}", e)
+            }
         })?;
     let status = response.status();
     if status.is_success() {
@@ -850,7 +1024,7 @@ fn main() {
             if cached_credentials.is_some() {
                 write_log("Setup: credentials loaded from keyring");
             } else {
-                write_log("Setup: no credentials found in keyring");
+                write_log("Setup: no credentials in keyring (not configured or backend unavailable — see above)");
             }
             app.manage(AppState {
                 settings: RwLock::new(settings.clone()),
