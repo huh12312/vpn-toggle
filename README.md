@@ -60,7 +60,23 @@ The toggle is disabled when the gateway is offline, preventing you from routing 
 
 ## Installation
 
-Download the latest `.exe` installer from the [Releases](../../releases) page and run it. Windows only.
+Download the latest build for your platform from the [Releases](../../releases) page.
+
+**Windows** — download the `.exe` (NSIS) installer and run it.
+
+**macOS** — download the `.dmg` (universal — Apple Silicon + Intel), open it, and drag
+**VPN Toggle** to Applications. The app runs as a menu-bar item (no Dock icon).
+
+> The macOS build is currently **unsigned / not notarized**, so Gatekeeper will block the
+> first launch. To open it once:
+> - **macOS 13 Ventura and earlier:** right-click the app → **Open** → **Open**.
+> - **macOS 14 Sonoma / 15 Sequoia:** double-click once (it will be blocked), then go to
+>   **System Settings → Privacy & Security**, scroll to the "VPN Toggle was blocked" notice,
+>   and click **Open Anyway**.
+> - **Terminal alternative (any version):** `xattr -cr "/Applications/VPN Toggle.app"` then open normally.
+>
+> On first credential save, macOS prompts to use the Keychain — click **Always Allow** so
+> credentials persist without re-prompting on every launch.
 
 ## Development
 

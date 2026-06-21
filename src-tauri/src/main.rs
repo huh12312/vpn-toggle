@@ -1012,12 +1012,21 @@ fn main() {
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             // Second instance launched — focus the existing window
             if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "macos")]
+                let _ = app.show();
                 let _ = window.show();
                 let _ = window.set_focus();
                 let _ = window.emit("window-visibility", true);
             }
         }))
         .setup(|app| {
+            // macOS: run as a menu-bar/tray-only app — no Dock icon, not in Cmd-Tab.
+            // Log on failure: a silent failure would leave a Dock icon and change the UX.
+            #[cfg(target_os = "macos")]
+            if let Err(e) = app.handle().set_activation_policy(tauri::ActivationPolicy::Accessory) {
+                write_log(&format!("Setup: set_activation_policy(Accessory) failed: {e}"));
+            }
+
             write_log("Setup: loading settings");
             let settings = load_settings_from_store(app.handle());
             let cached_credentials = load_credentials_from_keyring();
@@ -1046,6 +1055,8 @@ fn main() {
                 .on_menu_event(|app: &AppHandle, event| match event.id().as_ref() {
                     "show" => {
                         if let Some(window) = app.get_webview_window("main") {
+                            #[cfg(target_os = "macos")]
+                            let _ = app.show();
                             let _ = window.show();
                             let _ = window.set_focus();
                             let _ = window.emit("window-visibility", true);
@@ -1063,6 +1074,8 @@ fn main() {
                     } = event
                     {
                         if let Some(window) = tray.app_handle().get_webview_window("main") {
+                            #[cfg(target_os = "macos")]
+                            let _ = tray.app_handle().show();
                             let _ = window.show();
                             let _ = window.set_focus();
                             let _ = window.emit("window-visibility", true);

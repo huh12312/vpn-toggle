@@ -2,6 +2,15 @@
 
 All notable changes to VPN Toggle are documented here.
 
+## [Unreleased]
+
+### Added
+- **macOS support** — the app now builds and runs on macOS (universal binary: Apple Silicon + Intel), distributed as a `.dmg`. It runs as a menu-bar/tray-only app (no Dock icon) via the macOS Accessory activation policy, matching the Windows tray-only experience. The window foregrounds correctly when shown from the tray under that policy.
+- **macOS CI builds** — the GitHub Actions release workflow now builds Windows **and** macOS from a single `v*` tag. The `lint` job is matrixed over both OSes (so the macOS-only keyring backend is compiled and gated in CI), a dedicated `create-release` job creates one draft release (avoiding duplicate-draft races), and a macOS first-boot smoke step launches the built app and asserts startup reaches "Setup: complete".
+
+### Notes
+- macOS builds are currently **unsigned / not notarized** — see the README for the one-time Gatekeeper "Open Anyway" / `xattr` step. The CI workflow has commented-out `APPLE_*` signing secrets ready to enable later with no rework.
+
 ## [1.1.24] — 2026-06-21
 
 ### Fixed

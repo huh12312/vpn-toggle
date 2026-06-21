@@ -10,8 +10,16 @@ permissions:
 
 jobs:
   lint:
-    name: Lint & Check
-    runs-on: windows-latest
+    name: Lint & Check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -25,7 +33,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -41,12 +49,60 @@ jobs:
       - name: Rust check
         # --no-default-features skips custom-protocol, which prevents tauri::generate_context!()
         # from panicking when ../dist doesn't exist (frontend not built in lint job)
-        run: cargo check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --no-default-features
+        run: cargo check --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} --no-default-features
 
-  build-windows:
-    name: Build Windows
-    runs-on: windows-latest
+  create-release:
+    name: Create draft release
+    runs-on: ubuntu-latest
     needs: lint
+    outputs:
+      release_id: ${{ steps.create.outputs.result }}
+    steps:
+      - name: Create draft release
+        id: create
+        uses: actions/github-script@v7
+        with:
+          result-encoding: string
+          script: |
+            const tag = context.ref.replace('refs/tags/', '');
+            // Idempotent: reuse an existing (draft) release for this tag so workflow
+            // re-runs and RC iteration on the same tag don't 422 or create duplicates.
+            // listReleases includes drafts for tokens with contents:write.
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 100,
+            });
+            const existing = releases.find((r) => r.tag_name === tag);
+            if (existing) {
+              core.info(`Reusing existing release ${existing.id} for ${tag}`);
+              return existing.id;
+            }
+            const { data } = await github.rest.repos.createRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag_name: tag,
+              name: `VPN Toggle ${tag}`,
+              body: 'See CHANGELOG for details.',
+              draft: true,
+              prerelease: false,
+            });
+            return data.id;
+
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rust_targets: x86_64-pc-windows-msvc
+            args: '--target x86_64-pc-windows-msvc'
+          - os: macos-latest
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            args: '--target universal-apple-darwin'
 
     steps:
       - name: Checkout
@@ -61,7 +117,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.rust_targets }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -93,10 +149,43 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # --- macOS code signing & notarization (unsigned by default) ---
+          # To produce signed + notarized macOS builds, add these as repo secrets and uncomment:
+          # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          # APPLE_ID: ${{ secrets.APPLE_ID }}
+          # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'VPN Toggle ${{ github.ref_name }}'
-          releaseBody: 'See CHANGELOG for details.'
-          releaseDraft: true
-          prerelease: false
-          args: --target x86_64-pc-windows-msvc
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          args: ${{ matrix.args }}
+
+      - name: Smoke test (macOS first-boot)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=$(find src-tauri/target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name '*.app' | head -n1)
+          if [ -z "$APP" ]; then
+            echo "SMOKE FAIL: no .app bundle found under bundle/macos — check the build output path"
+            exit 1
+          fi
+          echo "Launching $APP"
+          LOG="$HOME/Library/Logs/VPN Toggle/app.log"
+          rm -f "$LOG" || true
+          open -n "$APP"
+          # Give the app time to run its setup() and write logs
+          sleep 12
+          # Quit it (tray app has no window to close; kill the process by bundle name)
+          osascript -e 'tell application "VPN Toggle" to quit' || pkill -f 'VPN Toggle' || true
+          sleep 2
+          echo "----- app.log -----"
+          if [ -f "$LOG" ]; then cat "$LOG"; else echo "NO LOG FILE FOUND"; fi
+          echo "-------------------"
+          if [ -f "$LOG" ] && grep -q "Setup: complete" "$LOG"; then
+            echo "SMOKE PASS: app reached 'Setup: complete' on first boot"
+          else
+            echo "SMOKE FAIL: app did not reach 'Setup: complete'"
+            exit 1
+          fi
